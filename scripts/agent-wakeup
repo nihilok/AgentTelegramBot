@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""
+agent-wakeup: Routes user input to an AI agent session.
+Uses Herdr terminal automation if available to type directly into the pane,
+or falls back to agentapi send-message.
+"""
+
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+
+def mark_db_consumed(session_id):
+    db_path = os.path.expanduser("~/.gemini/antigravity-cli/agent_bot.db")
+    if os.path.exists(db_path):
+        try:
+            conn = sqlite3.connect(db_path)
+            cur = conn.cursor()
+            cur.execute("UPDATE inbox_messages SET consumed = 1 WHERE session_id = ? AND consumed = 0", (session_id,))
+            conn.commit()
+            conn.close()
+        except Exception:
+            pass
+
+AGENTAPI_PATH = os.path.expanduser("~/.gemini/antigravity-cli/bin/agentapi")
+
+def get_herdr_agent(session_id):
+    try:
+        proc = subprocess.run(
+            ["herdr", "agent", "list"],
+            capture_output=True,
+            text=True,
+            timeout=3
+        )
+        if proc.returncode != 0:
+            return None
+        data = json.loads(proc.stdout)
+        agents = data.get("result", {}).get("agents", [])
+        for a in agents:
+            sess = a.get("agent_session", {})
+            if sess.get("value") == session_id:
+                return a
+    except Exception as e:
+        sys.stderr.write(f"herdr agent list error: {e}\n")
+    return None
+
+def wake_via_agentapi(session_id, text):
+    agy_bin = os.path.expanduser("~/.local/bin/agy")
+    try:
+        proc = subprocess.run(
+            [
+                agy_bin,
+                "agentapi",
+                "send-message",
+                "--title=Telegram Reply from User",
+                session_id,
+                f"[Telegram Reply from User]: {text}"
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5
+        )
+        return proc.returncode == 0
+    except Exception as e:
+        sys.stderr.write(f"agentapi error: {e}\n")
+        return False
+
+def main():
+    if len(sys.argv) < 3:
+        print("Usage: agent-wakeup <session_id> <message_text>")
+        sys.exit(1)
+
+    session_id = sys.argv[1]
+    message_text = sys.argv[2]
+
+    # 1. Try to find the agent in Herdr
+    agent = get_herdr_agent(session_id)
+    if agent:
+        pane_id = agent.get("pane_id")
+        status = agent.get("agent_status", "unknown")
+        sys.stderr.write(f"Found session {session_id} in Herdr pane {pane_id} (status: {status})\n")
+
+        prompt_str = f"[Telegram Reply from User]: {message_text}"
+
+        if status in ("idle", "done"):
+            # Agent is sitting at prompt - submit prompt via herdr agent prompt
+            cmd = ["herdr", "agent", "prompt", pane_id, prompt_str]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode == 0:
+                mark_db_consumed(session_id)
+                print(json.dumps({"method": "herdr_prompt", "pane_id": pane_id, "status": "ok"}))
+                sys.exit(0)
+            else:
+                sys.stderr.write(f"herdr agent prompt failed: {res.stderr}, trying pane run...\n")
+                # Fallback to pane run
+                res_pane = subprocess.run(["herdr", "pane", "run", pane_id, prompt_str], capture_output=True, text=True)
+                if res_pane.returncode == 0:
+                    mark_db_consumed(session_id)
+                    print(json.dumps({"method": "herdr_pane_run", "pane_id": pane_id, "status": "ok"}))
+                    sys.exit(0)
+
+        elif status == "blocked":
+            # Agent is waiting at an interactive modal / question
+            sys.stderr.write("Agent is blocked on question/modal, sending keys to pane...\n")
+            res_pane = subprocess.run(["herdr", "pane", "run", pane_id, message_text], capture_output=True, text=True)
+            if res_pane.returncode == 0:
+                mark_db_consumed(session_id)
+                print(json.dumps({"method": "herdr_pane_run_blocked", "pane_id": pane_id, "status": "ok"}))
+                sys.exit(0)
+
+        elif status == "working":
+            # Agent is already executing a turn; queue it via agentapi so it handles it next
+            sys.stderr.write("Agent is already working; queueing via agentapi...\n")
+            if wake_via_agentapi(session_id, message_text):
+                print(json.dumps({"method": "agentapi_queued", "status": "ok"}))
+                sys.exit(0)
+
+    # 2. Fallback if not in Herdr
+    sys.stderr.write(f"Session {session_id} not managed in Herdr or Herdr unavailable. Falling back to agentapi.\n")
+    if wake_via_agentapi(session_id, message_text):
+        print(json.dumps({"method": "agentapi_fallback", "status": "ok"}))
+        sys.exit(0)
+    else:
+        print(json.dumps({"method": "failed", "status": "error"}))
+        sys.exit(1)
+
+if __name__ == "__main__":
+    main()

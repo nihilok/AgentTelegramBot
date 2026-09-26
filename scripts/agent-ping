@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""
+agent-ping: Send a notification to AgentTelegramBot from an AI agent or shell.
+"""
+
+import argparse
+import glob
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+DEFAULT_PORT = 8765
+SUMMARIES_DB = os.path.expanduser("~/.gemini/antigravity-cli/conversation_summaries.db")
+PRESENCE_DIR = os.path.expanduser("~/.gemini/antigravity-cli/presence")
+
+def detect_agy_session():
+    # 1. Environment variable
+    env_id = (
+        os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+        or os.environ.get("AGY_CONVERSATION_ID")
+        or os.environ.get("CONVERSATION_ID")
+    )
+    if env_id:
+        return env_id
+
+    # 2. Herdr pane session resolution
+    pane_id = os.environ.get("HERDR_PANE_ID")
+    if pane_id:
+        try:
+            res = subprocess.run(["herdr", "agent", "get", pane_id], capture_output=True, text=True, timeout=2)
+            if res.returncode == 0:
+                data = json.loads(res.stdout)
+                sess = data.get("result", {}).get("agent", {}).get("agent_session", {}).get("value")
+                if sess:
+                    return sess
+        except Exception:
+            pass
+
+    # 3. Most recent active lock file
+    try:
+        lock_files = glob.glob(os.path.join(PRESENCE_DIR, "*.lock"))
+        if lock_files:
+            latest_lock = max(lock_files, key=os.path.getmtime)
+            basename = os.path.basename(latest_lock)
+            return basename.replace(".lock", "")
+    except Exception:
+        pass
+
+    # 3. Most recent session in conversation_summaries.db
+    if os.path.exists(SUMMARIES_DB):
+        try:
+            conn = sqlite3.connect(SUMMARIES_DB)
+            cur = conn.cursor()
+            cur.execute("SELECT conversation_id FROM conversation_summaries ORDER BY last_modified_time DESC LIMIT 1")
+            row = cur.fetchone()
+            conn.close()
+            if row:
+                return row[0]
+        except Exception:
+            pass
+
+    return "unknown-session"
+
+def lookup_agy_title(session_id):
+    if not os.path.exists(SUMMARIES_DB):
+        return None
+    try:
+        conn = sqlite3.connect(SUMMARIES_DB)
+        cur = conn.cursor()
+        cur.execute("SELECT title FROM conversation_summaries WHERE conversation_id = ?", (session_id,))
+        row = cur.fetchone()
+        conn.close()
+        if row and row[0]:
+            return row[0]
+    except Exception:
+        pass
+    return None
+
+def main():
+    parser = argparse.ArgumentParser(description="Send an alert to AgentTelegramBot")
+    parser.add_argument("message", help="The notification message text")
+    parser.add_argument("-s", "--session", dest="session_id", default=None, help="Session / Conversation ID")
+    parser.add_argument("-t", "--title", dest="title", default=None, help="Notification title")
+    parser.add_argument("-u", "--urgency", dest="urgency", choices=["info", "action_required", "alert", "success"], default="info", help="Urgency level")
+    parser.add_argument("--source", dest="source", default="agy", help="Agent source (agy, claude, codex, generic)")
+    parser.add_argument("-w", "--workspace", dest="workspace", default=os.getcwd(), help="Workspace directory")
+    parser.add_argument("-p", "--port", dest="port", type=int, default=DEFAULT_PORT, help="AgentTelegramBot IPC port")
+    parser.add_argument("--wait-reply", dest="wait_reply", action="store_true", help="Block and wait for user reply on Telegram")
+    parser.add_argument("--timeout", dest="timeout", type=int, default=120, help="Wait timeout in seconds")
+
+    args = parser.parse_args()
+
+    session_id = args.session_id
+    if not session_id:
+        if args.source == "agy":
+            session_id = detect_agy_session()
+        else:
+            session_id = "agent-session"
+
+    title = args.title
+    if not title and args.source == "agy":
+        title = lookup_agy_title(session_id)
+
+    payload = {
+        "source": args.source,
+        "session_id": session_id,
+        "title": title,
+        "message": args.message,
+        "urgency": args.urgency,
+        "workspace": args.workspace
+    }
+
+    url = f"http://127.0.0.1:{args.port}/notify"
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+
+    try:
+        with urllib.request.urlopen(req, timeout=10) as response:
+            res_body = response.read().decode("utf-8")
+            res_json = json.loads(res_body)
+            if res_json.get("ok"):
+                msg_id = res_json.get("telegram_message_id")
+                print(f"Notification delivered to Telegram (message_id: {msg_id})")
+            else:
+                print(f"Error from bot: {res_json.get('error')}", file=sys.stderr)
+                sys.exit(1)
+    except urllib.error.URLError as e:
+        print(f"Could not connect to AgentTelegramBot at {url}: {e}", file=sys.stderr)
+        print("Ensure agent-telegram-bot is running (e.g. systemctl --user status agent-bot)", file=sys.stderr)
+        sys.exit(1)
+
+    if args.wait_reply:
+        import time
+        inbox_url = f"http://127.0.0.1:{args.port}/inbox/{session_id}?consume=true"
+        start_time = time.time()
+        print(f"Waiting for user reply to session {session_id} on Telegram (timeout: {args.timeout}s)...")
+        while time.time() - start_time < args.timeout:
+            try:
+                with urllib.request.urlopen(inbox_url, timeout=5) as in_resp:
+                    in_data = json.loads(in_resp.read().decode("utf-8"))
+                    messages = in_data.get("messages", [])
+                    if messages:
+                        print("User replied:")
+                        for m in messages:
+                            print(m.get("content"))
+                        sys.exit(0)
+            except Exception:
+                pass
+            time.sleep(2)
+        print("Timed out waiting for reply.", file=sys.stderr)
+        sys.exit(2)
+
+if __name__ == "__main__":
+    main()

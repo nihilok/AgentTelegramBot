@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""
+agy-hook-notify: Antigravity lifecycle hook script for AgentTelegramBot.
+Safely handles stdin/stdout contracts for PreToolUse, Stop, and PreInvocation.
+"""
+
+import argparse
+import json
+import os
+import sqlite3
+import sys
+import urllib.error
+import urllib.request
+
+SUMMARIES_DB = os.path.expanduser("~/.gemini/antigravity-cli/conversation_summaries.db")
+DEFAULT_PORT = 8765
+
+def get_conversation_title(conv_id):
+    if not os.path.exists(SUMMARIES_DB):
+        return None
+    try:
+        conn = sqlite3.connect(SUMMARIES_DB)
+        cur = conn.cursor()
+        cur.execute("SELECT title FROM conversation_summaries WHERE conversation_id = ?", (conv_id,))
+        row = cur.fetchone()
+        conn.close()
+        if row and row[0]:
+            return row[0]
+    except Exception:
+        pass
+    return None
+
+def send_bot_notify(payload, port=DEFAULT_PORT):
+    url = f"http://127.0.0.1:{port}/notify"
+    try:
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
+
+def fetch_inbox_messages(conv_id, port=DEFAULT_PORT):
+    url = f"http://127.0.0.1:{port}/inbox/{conv_id}?consume=true"
+    try:
+        req = urllib.request.Request(url)
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return data.get("messages", [])
+    except Exception:
+        return []
+
+def get_last_assistant_response(transcript_path, max_len=400):
+    if not transcript_path or not os.path.exists(transcript_path):
+        return None
+    try:
+        with open(transcript_path, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+            for line in reversed(lines):
+                step = json.loads(line)
+                if step.get("type") == "PLANNER_RESPONSE":
+                    content = step.get("content")
+                    if content and content.strip():
+                        clean = content.strip()
+                        if len(clean) > max_len:
+                            clean = clean[:max_len].rsplit(" ", 1)[0] + "..."
+                        return clean
+    except Exception:
+        pass
+    return None
+
+def main():
+    parser = argparse.ArgumentParser(description="Antigravity Lifecycle Hook for AgentTelegramBot")
+    parser.add_argument("--event", required=True, choices=["pre-tool", "post-tool", "pre-invocation", "stop"], help="Hook event type")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Bot port")
+    args = parser.parse_args()
+
+    # Read stdin JSON from Antigravity
+    try:
+        raw_input = sys.stdin.read()
+        ctx = json.loads(raw_input) if raw_input.strip() else {}
+    except Exception:
+        ctx = {}
+
+    conv_id = ctx.get("conversationId", "unknown")
+    title = get_conversation_title(conv_id)
+    workspaces = ctx.get("workspacePaths", [])
+    ws_str = workspaces[0] if workspaces else os.getcwd()
+
+    if args.event == "stop":
+        reason = ctx.get("terminationReason", "model_stop")
+        err = ctx.get("error", "")
+        transcript_path = ctx.get("transcriptPath")
+
+        reason_str = str(reason).upper().replace("_", "")
+        last_resp = get_last_assistant_response(transcript_path)
+
+        if reason_str in ("NOTOOLCALL", "MODELSTOP", "NORMAL", "DONE", "SUCCESS", ""):
+            urgency = "success"
+            msg = last_resp if last_resp else "Ready for your next prompt."
+        elif "MAX_STEP" in reason_str:
+            urgency = "alert"
+            prefix = "⚠️ Reached step limit."
+            msg = f"{prefix}\n\n{last_resp}" if last_resp else prefix
+        elif err or "ERROR" in reason_str:
+            urgency = "alert"
+            prefix = f"🚨 Stopped with error: {err}" if err else "🚨 Stopped with error."
+            msg = f"{prefix}\n\n{last_resp}" if last_resp else prefix
+        else:
+            urgency = "info"
+            msg = last_resp if last_resp else f"Stopped: {reason}"
+
+        send_bot_notify({
+            "source": "agy",
+            "session_id": conv_id,
+            "title": title or "Task Finished",
+            "message": msg,
+            "urgency": urgency,
+            "workspace": ws_str
+        }, port=args.port)
+
+        # Output default stop response
+        print(json.dumps({}))
+        sys.exit(0)
+
+    elif args.event == "pre-tool":
+        tool_call = ctx.get("toolCall", {})
+        tool_name = tool_call.get("name", "")
+        tool_args = tool_call.get("args", {})
+
+        if tool_name == "ask_question":
+            questions = tool_args.get("questions", [])
+            q_text = ""
+            for q in questions:
+                q_title = q.get("question", "")
+                options = q.get("options", [])
+                opts_str = "\n".join([f"  • {opt}" for opt in options])
+                q_text += f"{q_title}\n{opts_str}\n"
+
+            send_bot_notify({
+                "source": "agy",
+                "session_id": conv_id,
+                "title": title or "Question for User",
+                "message": f"Agent is waiting for your answer:\n\n{q_text}",
+                "urgency": "action_required",
+                "workspace": ws_str
+            }, port=args.port)
+
+        # Allow execution to continue
+        print(json.dumps({}))
+        sys.exit(0)
+
+    elif args.event == "pre-invocation":
+        # Check if user sent any Telegram replies for this session
+        inbox = fetch_inbox_messages(conv_id, port=args.port)
+        inject_steps = []
+        for item in inbox:
+            user_text = item.get("content", "")
+            if user_text:
+                inject_steps.append({
+                    "userMessage": f"[Telegram Reply from User]: {user_text}"
+                })
+
+        # Return injectSteps
+        print(json.dumps({"injectSteps": inject_steps}))
+        sys.exit(0)
+
+    else:
+        # Default empty output
+        print(json.dumps({}))
+        sys.exit(0)
+
+if __name__ == "__main__":
+    main()

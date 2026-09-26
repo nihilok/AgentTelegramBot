@@ -1,0 +1,21 @@
+[Unit]
+Description=Agent Telegram Bot (AI Agent Notifications & Interaction)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Code/AgentTelegramBot
+ExecStart=%h/Code/AgentTelegramBot/target/release/agent-telegram-bot
+Restart=always
+RestartSec=5s
+
+# Load environment variables
+EnvironmentFile=-%h/Code/AgentTelegramBot/.env
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

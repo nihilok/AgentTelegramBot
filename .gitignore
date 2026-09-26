@@ -1,0 +1,9 @@
+/target
+.env
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+__pycache__/
+*.py[cod]
+*$py.class
