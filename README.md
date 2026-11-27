@@ -136,7 +136,8 @@ Because Telegram only allows one `getUpdates` poller per bot token, run **one** 
 
 1. **On each satellite machine** (e.g. a laptop or secondary workstation):
    * Install `scripts/agy-hook-notify`, `scripts/agent-wakeup`, and `scripts/agent-ping` into `~/.local/bin/`.
-   * Configure `~/.gemini/config/hooks.json` with the `agent-telegram-bot` hooks (and `herdr` metadata hooks if using `herdr` prompt injection).
+   * Configure `~/.gemini/config/hooks.json` with the `agent-telegram-bot` hooks (if local port `8765` is already in use, forward an alternate port like `18765:127.0.0.1:8765` and pass `--port 18765` to `agy-hook-notify`).
+   * Ensure `herdr`'s `antigravity_cli` `PreInvocation` hook (`herdr-agent-state.sh`) is also configured in `~/.gemini/config/hooks.json` on each machine. Because it runs on `PreInvocation`, a newly started `agy` session needs at least one prompt before `herdr` knows its `agent_session` ID for proactive `agent-wakeup` injection.
    * Forward local port `8765` to the hub via SSH:
      ```bash
      ssh -N -L 8765:127.0.0.1:8765 my-hub
