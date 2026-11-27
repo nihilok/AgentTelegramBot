@@ -43,6 +43,7 @@ impl Database {
                 source TEXT NOT NULL,
                 title TEXT,
                 workspace TEXT,
+                host TEXT,
                 last_active_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
 
@@ -72,6 +73,17 @@ impl Database {
                 updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
             );",
         )?;
+
+        // Migrate existing sessions tables that predate the host column
+        let mut stmt = conn.prepare("PRAGMA table_info(sessions)")?;
+        let has_host = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|col| col == "host");
+        if !has_host {
+            conn.execute("ALTER TABLE sessions ADD COLUMN host TEXT", [])?;
+        }
+
         Ok(())
     }
 
@@ -81,17 +93,19 @@ impl Database {
         source: &str,
         title: Option<&str>,
         workspace: Option<&str>,
+        host: Option<&str>,
     ) -> anyhow::Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO sessions (session_id, source, title, workspace, last_active_at)
-             VALUES (?1, ?2, ?3, ?4, CURRENT_TIMESTAMP)
+            "INSERT INTO sessions (session_id, source, title, workspace, host, last_active_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, CURRENT_TIMESTAMP)
              ON CONFLICT(session_id) DO UPDATE SET
                  source = excluded.source,
                  title = COALESCE(excluded.title, sessions.title),
                  workspace = COALESCE(excluded.workspace, sessions.workspace),
+                 host = COALESCE(excluded.host, sessions.host),
                  last_active_at = CURRENT_TIMESTAMP;",
-            params![session_id, source, title, workspace],
+            params![session_id, source, title, workspace, host],
         )?;
         Ok(())
     }
@@ -196,10 +210,30 @@ impl Database {
         Ok(messages)
     }
 
+    pub fn mark_session_messages_consumed(&self, session_id: &str) -> anyhow::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE inbox_messages SET consumed = 1 WHERE session_id = ?1 AND consumed = 0",
+            params![session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_session_host(&self, session_id: &str) -> anyhow::Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT host FROM sessions WHERE session_id = ?1")?;
+        let mut rows = stmt.query(params![session_id])?;
+        if let Some(row) = rows.next()? {
+            Ok(row.get(0)?)
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn list_recent_sessions(&self, limit: usize) -> anyhow::Result<Vec<SessionRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT session_id, source, title, workspace, last_active_at
+            "SELECT session_id, source, title, workspace, host, last_active_at
              FROM sessions
              ORDER BY last_active_at DESC
              LIMIT ?1",
@@ -211,7 +245,8 @@ impl Database {
                 source: row.get(1)?,
                 title: row.get(2)?,
                 workspace: row.get(3)?,
-                last_active_at: row.get(4)?,
+                host: row.get(4)?,
+                last_active_at: row.get(5)?,
             })
         })?;
 
@@ -256,5 +291,44 @@ impl Database {
             params![user_id],
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_host_migration_and_lookup() {
+        let dir = std::env::temp_dir().join(format!("agent_bot_test_{}", std::process::id()));
+        let db_path = dir.join("test.db");
+        let _ = fs::remove_dir_all(&dir);
+
+        // Simulate legacy DB without `host` column
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (
+                    session_id TEXT PRIMARY KEY,
+                    source TEXT NOT NULL,
+                    title TEXT,
+                    workspace TEXT,
+                    last_active_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );",
+            )
+            .unwrap();
+        }
+
+        let db = Database::open(&db_path).unwrap();
+        db.upsert_session("sess-1", "agy", Some("Test"), Some("/tmp"), Some("my-mac"))
+            .unwrap();
+        assert_eq!(db.get_session_host("sess-1").unwrap().as_deref(), Some("my-mac"));
+
+        let sessions = db.list_recent_sessions(5).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].host.as_deref(), Some("my-mac"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

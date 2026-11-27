@@ -31,35 +31,94 @@ fn is_authorised(config: &Config, user_id: i64) -> bool {
     }
 }
 
-async fn wake_up_agent(source: &str, session_id: &str, text: &str) {
-    if source == "agy" {
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+fn format_source_label(source: &str, host: Option<&str>) -> String {
+    match host.filter(|h| !h.is_empty()) {
+        Some(h) => format!("{} @ {}", source.to_uppercase(), h),
+        None => source.to_uppercase(),
+    }
+}
+
+async fn wake_up_agent(config: &Config, db: &Database, source: &str, session_id: &str, text: &str) {
+    if source != "agy" {
+        return;
+    }
+
+    let session_host = db.get_session_host(session_id).ok().flatten();
+    let remote_host = session_host
+        .as_deref()
+        .filter(|h| !h.is_empty() && *h != config.local_host);
+
+    let mut cmd = if let Some(host) = remote_host {
+        let ssh_target = config
+            .host_ssh_map
+            .get(host)
+            .map(String::as_str)
+            .unwrap_or(host);
+        info!(
+            "Triggering remote wakeup for agy session {} on {} (ssh: {})...",
+            session_id, host, ssh_target
+        );
+        let remote_cmd = format!("~/.local/bin/agent-wakeup {} -", shell_quote(session_id));
+        let mut c = tokio::process::Command::new("ssh");
+        c.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", ssh_target, &remote_cmd]);
+        c
+    } else {
         info!("Triggering reactive wakeup for agy session {} via agent-wakeup...", session_id);
         let wakeup_script = std::env::var("HOME")
             .map(|h| format!("{}/.local/bin/agent-wakeup", h))
             .unwrap_or_else(|_| "agent-wakeup".to_string());
+        let mut c = tokio::process::Command::new(&wakeup_script);
+        c.arg(session_id).arg("-");
+        c
+    };
 
-        let mut cmd = tokio::process::Command::new(&wakeup_script);
-        cmd.arg(session_id)
-            .arg(text);
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
 
-        match cmd.output().await {
-            Ok(output) if output.status.success() => {
-                info!(
-                    "Successfully delivered wakeup to session {}: {}",
-                    session_id,
-                    String::from_utf8_lossy(&output.stdout).trim()
-                );
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            warn!("Failed to execute agent-wakeup: {}", e);
+            return;
+        }
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        use tokio::io::AsyncWriteExt;
+        if let Err(e) = stdin.write_all(text.as_bytes()).await {
+            warn!("Failed to write reply text to agent-wakeup stdin: {}", e);
+        }
+    }
+
+    match child.wait_with_output().await {
+        Ok(output) if output.status.success() => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            info!("Successfully delivered wakeup to session {}: {}", session_id, stdout.trim());
+            // When Herdr injected the message directly, mark inbox consumed on the hub
+            // so PreInvocation does not inject the same message a second time.
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
+                let method = val.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                if method.starts_with("herdr_") {
+                    if let Err(e) = db.mark_session_messages_consumed(session_id) {
+                        warn!("Failed to mark inbox consumed for {}: {}", session_id, e);
+                    }
+                }
             }
-            Ok(output) => {
-                warn!(
-                    "agent-wakeup exited with status {:?}: {}",
-                    output.status,
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-            Err(e) => {
-                warn!("Failed to execute agent-wakeup: {}", e);
-            }
+        }
+        Ok(output) => {
+            warn!(
+                "agent-wakeup exited with status {:?}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Err(e) => {
+            warn!("Failed awaiting agent-wakeup: {}", e);
         }
     }
 }
@@ -112,9 +171,10 @@ pub async fn handle_command(
                             let is_current = targeted.as_deref() == Some(&s.session_id);
                             let marker = if is_current { " 🎯 *(active)*" } else { "" };
                             let title = s.title.as_deref().unwrap_or("Untitled");
+                            let label = format_source_label(&s.source, s.host.as_deref());
                             text.push_str(&format!(
                                 "• *[{}]* {}\n  `{}`{}\n  _Last active: {}_\n\n",
-                                s.source.to_uppercase(),
+                                label,
                                 title,
                                 s.session_id,
                                 marker,
@@ -154,10 +214,11 @@ pub async fn handle_command(
                             bot.send_message(msg.chat.id, format!("❌ Database error: {}", e)).await?;
                         } else {
                             let title = target.title.as_deref().unwrap_or("Untitled");
+                            let label = format_source_label(&target.source, target.host.as_deref());
                             bot.send_message(
                                 msg.chat.id,
                                 format!("🎯 Targeted session: *[{}]* {}\n`{}`\nAny direct messages will now route to this session.",
-                                    target.source.to_uppercase(), title, target.session_id)
+                                    label, title, target.session_id)
                             )
                             .parse_mode(ParseMode::Markdown)
                             .await?;
@@ -237,7 +298,7 @@ pub async fn handle_message(
                 match db.save_inbox_message(&session_id, &source, user_id, text, true, Some(reply_msg_id)) {
                     Ok(_) => {
                         info!("Recorded reply to session {} from user {}", session_id, user_id);
-                        wake_up_agent(&source, &session_id, text).await;
+                        wake_up_agent(&config, &db, &source, &session_id, text).await;
                         bot.send_message(
                             msg.chat.id,
                             format!("⚡ *Waking up agent and delivering reply to* `[{}] {}`", source.to_uppercase(), session_id),
@@ -266,7 +327,7 @@ pub async fn handle_message(
         let source = "agy";
         match db.save_inbox_message(&session_id, source, user_id, text, false, None) {
             Ok(_) => {
-                wake_up_agent(source, &session_id, text).await;
+                wake_up_agent(&config, &db, source, &session_id, text).await;
                 bot.send_message(
                     msg.chat.id,
                     format!("⚡ *Waking up agent and delivering message to* `[{}] {}`", source.to_uppercase(), session_id),

@@ -7,6 +7,7 @@ Safely handles stdin/stdout contracts for PreToolUse, Stop, and PreInvocation.
 import argparse
 import json
 import os
+import socket
 import sqlite3
 import sys
 import urllib.error
@@ -14,6 +15,10 @@ import urllib.request
 
 SUMMARIES_DB = os.path.expanduser("~/.gemini/antigravity-cli/conversation_summaries.db")
 DEFAULT_PORT = 8765
+
+
+def get_host():
+    return os.environ.get("AGENT_BOT_HOST") or socket.gethostname()
 
 def get_conversation_title(conv_id):
     if not os.path.exists(SUMMARIES_DB):
@@ -116,7 +121,8 @@ def main():
             "title": title or "Task Finished",
             "message": msg,
             "urgency": urgency,
-            "workspace": ws_str
+            "workspace": ws_str,
+            "host": get_host()
         }, port=args.port)
 
         # Output default stop response
@@ -143,11 +149,12 @@ def main():
                 "title": title or "Question for User",
                 "message": f"Agent is waiting for your answer:\n\n{q_text}",
                 "urgency": "action_required",
-                "workspace": ws_str
+                "workspace": ws_str,
+                "host": get_host()
             }, port=args.port)
 
         # Allow execution to continue
-        print(json.dumps({}))
+        print(json.dumps({"decision": "allow"}))
         sys.exit(0)
 
     elif args.event == "pre-invocation":

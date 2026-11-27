@@ -68,6 +68,7 @@ async fn handle_notify(
         &payload.source,
         payload.title.as_deref(),
         payload.workspace.as_deref(),
+        payload.host.as_deref(),
     ) {
         warn!("Failed to upsert session in DB: {}", e);
     }

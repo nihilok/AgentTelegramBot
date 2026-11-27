@@ -7,6 +7,7 @@ import argparse
 import glob
 import json
 import os
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -111,7 +112,8 @@ def main():
         "title": title,
         "message": args.message,
         "urgency": args.urgency,
-        "workspace": args.workspace
+        "workspace": args.workspace,
+        "host": os.environ.get("AGENT_BOT_HOST") or socket.gethostname()
     }
 
     url = f"http://127.0.0.1:{args.port}/notify"

@@ -7,6 +7,7 @@ or falls back to agentapi send-message.
 
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -25,10 +26,16 @@ def mark_db_consumed(session_id):
 
 AGENTAPI_PATH = os.path.expanduser("~/.gemini/antigravity-cli/bin/agentapi")
 
+
+def find_herdr():
+    return shutil.which("herdr") or os.path.expanduser("~/.local/bin/herdr")
+
+
 def get_herdr_agent(session_id):
+    herdr_bin = find_herdr()
     try:
         proc = subprocess.run(
-            ["herdr", "agent", "list"],
+            [herdr_bin, "agent", "list"],
             capture_output=True,
             text=True,
             timeout=3
@@ -68,11 +75,12 @@ def wake_via_agentapi(session_id, text):
 
 def main():
     if len(sys.argv) < 3:
-        print("Usage: agent-wakeup <session_id> <message_text>")
+        print("Usage: agent-wakeup <session_id> <message_text | ->")
         sys.exit(1)
 
     session_id = sys.argv[1]
-    message_text = sys.argv[2]
+    message_text = sys.stdin.read() if sys.argv[2] == "-" else sys.argv[2]
+    herdr_bin = find_herdr()
 
     # 1. Try to find the agent in Herdr
     agent = get_herdr_agent(session_id)
@@ -85,7 +93,7 @@ def main():
 
         if status in ("idle", "done"):
             # Agent is sitting at prompt - submit prompt via herdr agent prompt
-            cmd = ["herdr", "agent", "prompt", pane_id, prompt_str]
+            cmd = [herdr_bin, "agent", "prompt", pane_id, prompt_str]
             res = subprocess.run(cmd, capture_output=True, text=True)
             if res.returncode == 0:
                 mark_db_consumed(session_id)
@@ -94,7 +102,7 @@ def main():
             else:
                 sys.stderr.write(f"herdr agent prompt failed: {res.stderr}, trying pane run...\n")
                 # Fallback to pane run
-                res_pane = subprocess.run(["herdr", "pane", "run", pane_id, prompt_str], capture_output=True, text=True)
+                res_pane = subprocess.run([herdr_bin, "pane", "run", pane_id, prompt_str], capture_output=True, text=True)
                 if res_pane.returncode == 0:
                     mark_db_consumed(session_id)
                     print(json.dumps({"method": "herdr_pane_run", "pane_id": pane_id, "status": "ok"}))
@@ -103,7 +111,7 @@ def main():
         elif status == "blocked":
             # Agent is waiting at an interactive modal / question
             sys.stderr.write("Agent is blocked on question/modal, sending keys to pane...\n")
-            res_pane = subprocess.run(["herdr", "pane", "run", pane_id, message_text], capture_output=True, text=True)
+            res_pane = subprocess.run([herdr_bin, "pane", "run", pane_id, message_text], capture_output=True, text=True)
             if res_pane.returncode == 0:
                 mark_db_consumed(session_id)
                 print(json.dumps({"method": "herdr_pane_run_blocked", "pane_id": pane_id, "status": "ok"}))

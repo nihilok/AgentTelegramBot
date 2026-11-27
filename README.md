@@ -127,3 +127,26 @@ systemctl --user enable --now agent-bot
 # Check logs
 journalctl --user -u agent-bot -f
 ```
+
+---
+
+## 🌐 Multi-Host Setup (Single Bot Across Machines)
+
+Because Telegram only allows one `getUpdates` poller per bot token, run **one** `agent-telegram-bot` instance as a hub (e.g. on your always-on workstation) and connect satellite machines over an SSH tunnel:
+
+1. **On each satellite machine** (e.g. a laptop or secondary workstation):
+   * Install `scripts/agy-hook-notify`, `scripts/agent-wakeup`, and `scripts/agent-ping` into `~/.local/bin/`.
+   * Configure `~/.gemini/config/hooks.json` with the `agent-telegram-bot` hooks (and `herdr` metadata hooks if using `herdr` prompt injection).
+   * Forward local port `8765` to the hub via SSH:
+     ```bash
+     ssh -N -L 8765:127.0.0.1:8765 my-hub
+     ```
+     (You can keep this running with `autossh` or a `launchd`/`systemd` user service.)
+
+2. **On the hub**:
+   * Ensure passwordless SSH (`BatchMode=yes`) works from the hub to each satellite so `agent-telegram-bot` can invoke `~/.local/bin/agent-wakeup` remotely when you reply on Telegram.
+   * If a satellite's reported `hostname` differs from its `~/.ssh/config` alias, add `HOST_SSH_MAP` to the hub's `.env`:
+     ```env
+     HOST_SSH_MAP={"my-mac.local": "my-mac"}
+     ```
+   * Optionally set `AGENT_BOT_HOST` in the environment to override the `hostname` shown in Telegram headers (`[AGY @ host]`).

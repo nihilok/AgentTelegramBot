@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::path::{Path, PathBuf};
 
@@ -9,6 +9,8 @@ pub struct Config {
     pub default_chat_id: Option<i64>,
     pub bind_addr: String,
     pub db_path: PathBuf,
+    pub local_host: String,
+    pub host_ssh_map: HashMap<String, String>,
 }
 
 pub fn parse_user_ids(input: &str) -> Option<HashSet<i64>> {
@@ -60,6 +62,45 @@ fn expand_home<P: AsRef<Path>>(path: P) -> PathBuf {
     path.to_path_buf()
 }
 
+fn detect_local_host() -> String {
+    if let Ok(h) = env::var("AGENT_BOT_HOST") {
+        let trimmed = h.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Ok(output) = std::process::Command::new("hostname").output() {
+        if output.status.success() {
+            let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !name.is_empty() {
+                return name;
+            }
+        }
+    }
+    env::var("HOSTNAME").unwrap_or_else(|_| "localhost".to_string())
+}
+
+fn parse_host_ssh_map(input: &str) -> HashMap<String, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return HashMap::new();
+    }
+    if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(trimmed) {
+        return map;
+    }
+    let mut map = HashMap::new();
+    for pair in trimmed.split(',') {
+        if let Some((k, v)) = pair.split_once('=') {
+            let k = k.trim();
+            let v = v.trim();
+            if !k.is_empty() && !v.is_empty() {
+                map.insert(k.to_string(), v.to_string());
+            }
+        }
+    }
+    map
+}
+
 impl Config {
     pub fn from_env() -> anyhow::Result<Self> {
         let bot_token = env::var("TELOXIDE_TOKEN")
@@ -85,12 +126,36 @@ impl Config {
             .unwrap_or_else(|_| "~/.gemini/antigravity-cli/agent_bot.db".to_string());
         let db_path = expand_home(raw_db_path);
 
+        let local_host = detect_local_host();
+        let host_ssh_map = env::var("HOST_SSH_MAP")
+            .ok()
+            .map(|val| parse_host_ssh_map(&val))
+            .unwrap_or_default();
+
         Ok(Self {
             bot_token,
             authorised_users,
             default_chat_id,
             bind_addr,
             db_path,
+            local_host,
+            host_ssh_map,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_host_ssh_map() {
+        let json_map = parse_host_ssh_map(r#"{"m1.local": "m1", "box": "box-ssh"}"#);
+        assert_eq!(json_map.get("m1.local").map(String::as_str), Some("m1"));
+        assert_eq!(json_map.get("box").map(String::as_str), Some("box-ssh"));
+
+        let csv_map = parse_host_ssh_map("m1.local=m1, box=box-ssh");
+        assert_eq!(csv_map.get("m1.local").map(String::as_str), Some("m1"));
+        assert_eq!(csv_map.get("box").map(String::as_str), Some("box-ssh"));
     }
 }

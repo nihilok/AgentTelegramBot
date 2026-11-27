@@ -73,16 +73,46 @@ pub fn format_notification(req: &NotificationRequest) -> String {
     };
 
     let title = req.title.as_deref().unwrap_or("Session");
+    let source_label = match req.host.as_deref().filter(|h| !h.is_empty()) {
+        Some(h) => format!("{} @ {}", req.source.to_uppercase(), h),
+        None => req.source.to_uppercase(),
+    };
 
     // Clean, compact header without cluttering the screen
     let header = format!(
         "{} <b>[{}] {}</b> (<code>{}</code>)",
         icon,
-        html_escape(&req.source.to_uppercase()),
+        html_escape(&source_label),
         html_escape(title),
         short_session
     );
 
     let escaped_message = html_escape(&req.message);
     format!("{}\n\n{}", header, escaped_message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_notification_with_and_without_host() {
+        let base = NotificationRequest {
+            source: "agy".to_string(),
+            session_id: "70ca591d-d48a".to_string(),
+            title: Some("Refactor".to_string()),
+            message: "Done".to_string(),
+            urgency: "success".to_string(),
+            workspace: None,
+            host: None,
+            metadata: None,
+        };
+        assert!(format_notification(&base).contains("<b>[AGY] Refactor</b>"));
+
+        let with_host = NotificationRequest {
+            host: Some("my-mac".to_string()),
+            ..base
+        };
+        assert!(format_notification(&with_host).contains("<b>[AGY @ my-mac] Refactor</b>"));
+    }
 }

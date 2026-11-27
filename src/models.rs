@@ -13,6 +13,8 @@ pub struct NotificationRequest {
     #[serde(default)]
     pub workspace: Option<String>,
     #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
     pub metadata: Option<serde_json::Value>,
 }
 
@@ -38,6 +40,7 @@ pub struct SessionRecord {
     pub source: String,
     pub title: Option<String>,
     pub workspace: Option<String>,
+    pub host: Option<String>,
     pub last_active_at: String,
 }
 
