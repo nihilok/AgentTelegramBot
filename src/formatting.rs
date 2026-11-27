@@ -17,7 +17,16 @@ pub fn split_message(text: &str, max_len: usize) -> Vec<String> {
             break;
         }
 
-        let slice = &remaining[..max_len];
+        let mut end = max_len.min(remaining.len());
+        while !remaining.is_char_boundary(end) && end > 0 {
+            end -= 1;
+        }
+        // If max_len is smaller than the first UTF-8 character, advance by one char to make progress.
+        if end == 0 {
+            end = remaining.chars().next().map_or(0, char::len_utf8);
+        }
+
+        let slice = &remaining[..end];
 
         // 1. Try to split at paragraph boundary (\n\n)
         let split_pos = if let Some(pos) = slice.rfind("\n\n") {
@@ -31,16 +40,9 @@ pub fn split_message(text: &str, max_len: usize) -> Vec<String> {
         // 4. Try whitespace
         } else if let Some(pos) = slice.rfind(' ') {
             pos + 1
-        // 5. Hard break at UTF-8 char boundary
+        // 5. Hard break at the validated UTF-8 char boundary
         } else {
-            let mut byte_pos = max_len;
-            while !remaining.is_char_boundary(byte_pos) && byte_pos > 0 {
-                byte_pos -= 1;
-            }
-            if byte_pos == 0 {
-                byte_pos = max_len;
-            }
-            byte_pos
+            end
         };
 
         let (chunk, rest) = remaining.split_at(split_pos);
@@ -114,5 +116,14 @@ mod tests {
             ..base
         };
         assert!(format_notification(&with_host).contains("<b>[AGY @ my-mac] Refactor</b>"));
+    }
+
+    #[test]
+    fn test_split_message_utf8_boundary() {
+        // 4-byte emoji repeated; max_len=5 lands mid-character
+        let text = "😀😀😀";
+        let chunks = split_message(text, 5);
+        assert_eq!(chunks, vec!["😀", "😀", "😀"]);
+        assert_eq!(chunks.concat(), text);
     }
 }

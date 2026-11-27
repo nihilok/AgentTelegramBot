@@ -55,7 +55,7 @@ def fetch_inbox_messages(conv_id, port=DEFAULT_PORT):
     except Exception:
         return []
 
-def get_last_assistant_response(transcript_path, max_len=400):
+def get_last_assistant_response(transcript_path, max_len=None):
     if not transcript_path or not os.path.exists(transcript_path):
         return None
     try:
@@ -67,7 +67,7 @@ def get_last_assistant_response(transcript_path, max_len=400):
                     content = step.get("content")
                     if content and content.strip():
                         clean = content.strip()
-                        if len(clean) > max_len:
+                        if max_len is not None and len(clean) > max_len:
                             clean = clean[:max_len].rsplit(" ", 1)[0] + "..."
                         return clean
     except Exception:
