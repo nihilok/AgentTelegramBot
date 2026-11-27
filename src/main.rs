@@ -10,8 +10,8 @@ use teloxide::prelude::*;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
-use crate::api::{create_router, AppState};
-use crate::bot::{handle_command, handle_message, Command};
+use crate::api::{AppState, create_router};
+use crate::bot::{Command, handle_command, handle_message};
 use crate::config::Config;
 use crate::db::Database;
 
@@ -32,8 +32,10 @@ async fn main() -> anyhow::Result<()> {
     let config = match Config::from_env() {
         Ok(c) => Arc::new(c),
         Err(e) => {
-            eprintln!("Configuration Error: {}", e);
-            eprintln!("\nPlease ensure required environment variables are set (TELOXIDE_TOKEN, AUTHORISED_USERS).");
+            eprintln!("Configuration Error: {e}");
+            eprintln!(
+                "\nPlease ensure required environment variables are set (TELOXIDE_TOKEN, AUTHORISED_USERS)."
+            );
             std::process::exit(1);
         }
     };
@@ -41,7 +43,9 @@ async fn main() -> anyhow::Result<()> {
     if let Some(users) = &config.authorised_users {
         info!("Access control enabled: {} authorised user(s)", users.len());
     } else {
-        warn!("Access control disabled: bot is open to all Telegram users (AUTHORISED_USERS not set)");
+        warn!(
+            "Access control disabled: bot is open to all Telegram users (AUTHORISED_USERS not set)"
+        );
     }
 
     // Open SQLite database
@@ -49,7 +53,7 @@ async fn main() -> anyhow::Result<()> {
     let db = match Database::open(&config.db_path) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("Database Error: {}", e);
+            eprintln!("Database Error: {e}");
             std::process::exit(1);
         }
     };

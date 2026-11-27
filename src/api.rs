@@ -1,9 +1,9 @@
 use axum::{
+    Json, Router,
     extract::{Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
     routing::{get, post},
-    Json, Router,
 };
 use serde::Deserialize;
 use teloxide::prelude::*;
@@ -11,7 +11,7 @@ use teloxide::types::{ChatId, ParseMode};
 use tracing::{error, info, warn};
 
 use crate::db::Database;
-use crate::formatting::{format_notification, split_message, TELEGRAM_MAX_MESSAGE_LENGTH};
+use crate::formatting::{TELEGRAM_MAX_MESSAGE_LENGTH, format_notification, split_message};
 use crate::models::{NotificationRequest, NotificationResponse};
 
 #[derive(Clone)]
@@ -46,20 +46,17 @@ async fn handle_notify(
     State(state): State<AppState>,
     Json(payload): Json<NotificationRequest>,
 ) -> Result<Json<NotificationResponse>, (StatusCode, Json<NotificationResponse>)> {
-    let target_chat = match state.default_chat_id {
-        Some(id) => id,
-        None => {
-            let err = "No default_chat_id configured and no active user available".to_string();
-            error!("{}", err);
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(NotificationResponse {
-                    ok: false,
-                    telegram_message_id: None,
-                    error: Some(err),
-                }),
-            ));
-        }
+    let Some(target_chat) = state.default_chat_id else {
+        let err = "No default_chat_id configured and no active user available".to_string();
+        error!("{}", err);
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(NotificationResponse {
+                ok: false,
+                telegram_message_id: None,
+                error: Some(err),
+            }),
+        ));
     };
 
     // Upsert session in db
@@ -88,7 +85,10 @@ async fn handle_notify(
         let sent_msg = match send_res {
             Ok(msg) => msg,
             Err(e) => {
-                warn!("Failed to send HTML message chunk, falling back to plain text: {}", e);
+                warn!(
+                    "Failed to send HTML message chunk, falling back to plain text: {}",
+                    e
+                );
                 match state.bot.send_message(ChatId(target_chat), chunk).await {
                     Ok(msg) => msg,
                     Err(e2) => {
@@ -98,7 +98,7 @@ async fn handle_notify(
                             Json(NotificationResponse {
                                 ok: false,
                                 telegram_message_id: None,
-                                error: Some(format!("Telegram error: {}", e2)),
+                                error: Some(format!("Telegram error: {e2}")),
                             }),
                         ));
                     }
@@ -136,7 +136,10 @@ async fn handle_notify(
 
 async fn list_sessions(State(state): State<AppState>) -> impl IntoResponse {
     match state.db.list_recent_sessions(20) {
-        Ok(sessions) => (StatusCode::OK, Json(serde_json::json!({ "sessions": sessions }))),
+        Ok(sessions) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "sessions": sessions })),
+        ),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e.to_string() })),

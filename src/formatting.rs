@@ -88,7 +88,7 @@ pub fn format_notification(req: &NotificationRequest) -> String {
     );
 
     let escaped_message = html_escape(&req.message);
-    format!("{}\n\n{}", header, escaped_message)
+    format!("{header}\n\n{escaped_message}")
 }
 
 #[cfg(test)]

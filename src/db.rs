@@ -1,8 +1,8 @@
+use anyhow::Context;
+use rusqlite::{Connection, params};
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use anyhow::Context;
-use rusqlite::{params, Connection};
 
 use crate::models::{InboxMessage, SessionRecord};
 
@@ -19,7 +19,7 @@ impl Database {
         }
 
         let conn = Connection::open(path)
-            .with_context(|| format!("Failed to open SQLite database at {:?}", path))?;
+            .with_context(|| format!("Failed to open SQLite database at {}", path.display()))?;
 
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -239,7 +239,8 @@ impl Database {
              LIMIT ?1",
         )?;
 
-        let rows = stmt.query_map(params![limit as i64], |row| {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = stmt.query_map(params![limit], |row| {
             Ok(SessionRecord {
                 session_id: row.get(0)?,
                 source: row.get(1)?,
@@ -259,9 +260,8 @@ impl Database {
 
     pub fn get_user_target_session(&self, user_id: i64) -> anyhow::Result<Option<String>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT session_id FROM active_user_targets WHERE user_id = ?1",
-        )?;
+        let mut stmt =
+            conn.prepare("SELECT session_id FROM active_user_targets WHERE user_id = ?1")?;
         let mut rows = stmt.query(params![user_id])?;
 
         if let Some(row) = rows.next()? {
@@ -323,7 +323,10 @@ mod tests {
         let db = Database::open(&db_path).unwrap();
         db.upsert_session("sess-1", "agy", Some("Test"), Some("/tmp"), Some("my-mac"))
             .unwrap();
-        assert_eq!(db.get_session_host("sess-1").unwrap().as_deref(), Some("my-mac"));
+        assert_eq!(
+            db.get_session_host("sess-1").unwrap().as_deref(),
+            Some("my-mac")
+        );
 
         let sessions = db.list_recent_sessions(5).unwrap();
         assert_eq!(sessions.len(), 1);

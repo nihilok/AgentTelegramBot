@@ -45,19 +45,15 @@ pub fn parse_user_ids(input: &str) -> Option<HashSet<i64>> {
         })
         .collect();
 
-    if set.is_empty() {
-        None
-    } else {
-        Some(set)
-    }
+    if set.is_empty() { None } else { Some(set) }
 }
 
 fn expand_home<P: AsRef<Path>>(path: P) -> PathBuf {
     let path = path.as_ref();
-    if let Ok(stripped) = path.strip_prefix("~") {
-        if let Ok(home) = env::var("HOME") {
-            return PathBuf::from(home).join(stripped);
-        }
+    if let Ok(stripped) = path.strip_prefix("~")
+        && let Ok(home) = env::var("HOME")
+    {
+        return PathBuf::from(home).join(stripped);
     }
     path.to_path_buf()
 }
@@ -69,12 +65,12 @@ fn detect_local_host() -> String {
             return trimmed.to_string();
         }
     }
-    if let Ok(output) = std::process::Command::new("hostname").output() {
-        if output.status.success() {
-            let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !name.is_empty() {
-                return name;
-            }
+    if let Ok(output) = std::process::Command::new("hostname").output()
+        && output.status.success()
+    {
+        let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !name.is_empty() {
+            return name;
         }
     }
     env::var("HOSTNAME").unwrap_or_else(|_| "localhost".to_string())
@@ -129,8 +125,7 @@ impl Config {
         let local_host = detect_local_host();
         let host_ssh_map = env::var("HOST_SSH_MAP")
             .ok()
-            .map(|val| parse_host_ssh_map(&val))
-            .unwrap_or_default();
+            .map_or_default(|val| parse_host_ssh_map(&val));
 
         Ok(Self {
             bot_token,

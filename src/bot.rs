@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::sync::Arc;
 use teloxide::prelude::*;
 use teloxide::types::{ParseMode, ReplyParameters};
@@ -6,23 +7,37 @@ use tracing::{info, warn};
 
 use crate::config::Config;
 use crate::db::Database;
+use crate::formatting::html_escape;
 
-#[derive(BotCommands, Clone, Debug)]
-#[command(rename_rule = "lowercase", description = "These commands are supported:")]
-pub enum Command {
-    #[command(description = "Display help and bot instructions")]
-    Help,
-    #[command(description = "Start the bot")]
-    Start,
-    #[command(description = "List recent agent sessions")]
-    Sessions,
-    #[command(description = "Select an active agent session (e.g. /select 70ca591d)", parse_with = "split")]
-    Select { session_id: String },
-    #[command(description = "Show current status and targeted session")]
-    Status,
-    #[command(description = "Clear currently targeted session")]
-    Clear,
+mod command_def {
+    #![allow(unreachable_code)]
+    use teloxide::utils::command::BotCommands;
+
+    #[derive(BotCommands, Clone, Debug)]
+    #[command(
+        rename_rule = "lowercase",
+        description = "These commands are supported:"
+    )]
+    pub enum Command {
+        #[command(description = "Display help and bot instructions")]
+        Help,
+        #[command(description = "Start the bot")]
+        Start,
+        #[command(description = "List recent agent sessions")]
+        Sessions,
+        #[command(
+            description = "Select an active agent session (e.g. /select 70ca591d)",
+            parse_with = "split"
+        )]
+        Select { session_id: String },
+        #[command(description = "Show current status and targeted session")]
+        Status,
+        #[command(description = "Clear currently targeted session")]
+        Clear,
+    }
 }
+
+pub use command_def::Command;
 
 fn is_authorised(config: &Config, user_id: i64) -> bool {
     match &config.authorised_users {
@@ -53,24 +68,31 @@ async fn wake_up_agent(config: &Config, db: &Database, source: &str, session_id:
         .filter(|h| !h.is_empty() && *h != config.local_host);
 
     let mut cmd = if let Some(host) = remote_host {
-        let ssh_target = config
-            .host_ssh_map
-            .get(host)
-            .map(String::as_str)
-            .unwrap_or(host);
+        let ssh_target = config.host_ssh_map.get(host).map_or(host, String::as_str);
         info!(
             "Triggering remote wakeup for agy session {} on {} (ssh: {})...",
             session_id, host, ssh_target
         );
         let remote_cmd = format!("~/.local/bin/agent-wakeup {} -", shell_quote(session_id));
         let mut c = tokio::process::Command::new("ssh");
-        c.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", ssh_target, &remote_cmd]);
+        c.args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=5",
+            ssh_target,
+            &remote_cmd,
+        ]);
         c
     } else {
-        info!("Triggering reactive wakeup for agy session {} via agent-wakeup...", session_id);
-        let wakeup_script = std::env::var("HOME")
-            .map(|h| format!("{}/.local/bin/agent-wakeup", h))
-            .unwrap_or_else(|_| "agent-wakeup".to_string());
+        info!(
+            "Triggering reactive wakeup for agy session {} via agent-wakeup...",
+            session_id
+        );
+        let wakeup_script = std::env::var("HOME").map_or_else(
+            |_| "agent-wakeup".to_string(),
+            |h| format!("{h}/.local/bin/agent-wakeup"),
+        );
         let mut c = tokio::process::Command::new(&wakeup_script);
         c.arg(session_id).arg("-");
         c
@@ -98,16 +120,22 @@ async fn wake_up_agent(config: &Config, db: &Database, source: &str, session_id:
     match child.wait_with_output().await {
         Ok(output) if output.status.success() => {
             let stdout = String::from_utf8_lossy(&output.stdout);
-            info!("Successfully delivered wakeup to session {}: {}", session_id, stdout.trim());
+            info!(
+                "Successfully delivered wakeup to session {}: {}",
+                session_id,
+                stdout.trim()
+            );
             // When Herdr injected the message directly, mark inbox consumed on the hub
             // so PreInvocation does not inject the same message a second time.
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
-                let method = val.get("method").and_then(|m| m.as_str()).unwrap_or("");
-                if method.starts_with("herdr_") {
-                    if let Err(e) = db.mark_session_messages_consumed(session_id) {
-                        warn!("Failed to mark inbox consumed for {}: {}", session_id, e);
-                    }
-                }
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(stdout.trim())
+                && val
+                    .get("method")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("")
+                    .starts_with("herdr_")
+                && let Err(e) = db.mark_session_messages_consumed(session_id)
+            {
+                warn!("Failed to mark inbox consumed for {}: {}", session_id, e);
             }
         }
         Ok(output) => {
@@ -123,6 +151,115 @@ async fn wake_up_agent(config: &Config, db: &Database, source: &str, session_id:
     }
 }
 
+async fn handle_sessions_command(
+    bot: &Bot,
+    msg: &Message,
+    db: &Database,
+    user_id: i64,
+) -> ResponseResult<()> {
+    match db.list_recent_sessions(10) {
+        Ok(sessions) => {
+            if sessions.is_empty() {
+                bot.send_message(msg.chat.id, "No agent sessions recorded yet.")
+                    .await?;
+            } else {
+                let targeted = db.get_user_target_session(user_id).unwrap_or(None);
+                let mut text = String::from("📋 <b>Recent Agent Sessions:</b>\n\n");
+                for s in sessions {
+                    let is_current = targeted.as_deref() == Some(&s.session_id);
+                    let marker = if is_current {
+                        " 🎯 <i>(active)</i>"
+                    } else {
+                        ""
+                    };
+                    let title = html_escape(s.title.as_deref().unwrap_or("Untitled"));
+                    let label = html_escape(&format_source_label(&s.source, s.host.as_deref()));
+                    let sid = html_escape(&s.session_id);
+                    let last_active = html_escape(&s.last_active_at);
+                    let _ = writeln!(
+                        text,
+                        "• <b>[{label}]</b> {title}\n  <code>{sid}</code>{marker}\n  <i>Last active: {last_active}</i>\n"
+                    );
+                }
+                text.push_str(
+                    "To target a session directly: <code>/select &lt;session_id&gt;</code>",
+                );
+                bot.send_message(msg.chat.id, text)
+                    .parse_mode(ParseMode::Html)
+                    .await?;
+            }
+        }
+        Err(e) => {
+            bot.send_message(msg.chat.id, format!("❌ Error listing sessions: {e}"))
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn handle_select_command(
+    bot: &Bot,
+    msg: &Message,
+    db: &Database,
+    user_id: i64,
+    session_id: &str,
+) -> ResponseResult<()> {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty() {
+        bot.send_message(
+            msg.chat.id,
+            "Please specify a session ID. Example: <code>/select 70ca591d</code>",
+        )
+        .parse_mode(ParseMode::Html)
+        .await?;
+        return Ok(());
+    }
+
+    match db.list_recent_sessions(50) {
+        Ok(sessions) => {
+            let matched = sessions
+                .iter()
+                .find(|s| s.session_id == trimmed || s.session_id.starts_with(trimmed));
+
+            if let Some(target) = matched {
+                if let Err(e) = db.set_user_target_session(user_id, &target.session_id) {
+                    bot.send_message(msg.chat.id, format!("❌ Database error: {e}"))
+                        .await?;
+                } else {
+                    let title = html_escape(target.title.as_deref().unwrap_or("Untitled"));
+                    let label =
+                        html_escape(&format_source_label(&target.source, target.host.as_deref()));
+                    let sid = html_escape(&target.session_id);
+                    bot.send_message(
+                        msg.chat.id,
+                        format!(
+                            "🎯 Targeted session: <b>[{label}]</b> {title}\n<code>{sid}</code>\nAny direct messages will now route to this session."
+                        ),
+                    )
+                    .parse_mode(ParseMode::Html)
+                    .await?;
+                }
+            } else {
+                let _ = db.set_user_target_session(user_id, trimmed);
+                let escaped = html_escape(trimmed);
+                bot.send_message(
+                    msg.chat.id,
+                    format!(
+                        "🎯 Targeted session: <code>{escaped}</code> (session not yet in history)."
+                    ),
+                )
+                .parse_mode(ParseMode::Html)
+                .await?;
+            }
+        }
+        Err(e) => {
+            bot.send_message(msg.chat.id, format!("❌ Error: {e}"))
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn handle_command(
     bot: Bot,
     msg: Message,
@@ -130,10 +267,10 @@ pub async fn handle_command(
     config: Arc<Config>,
     db: Database,
 ) -> ResponseResult<()> {
-    let user_id = match msg.from.as_ref() {
-        Some(u) => u.id.0 as i64,
-        None => return Ok(()),
+    let Some(user) = msg.from.as_ref() else {
+        return Ok(());
     };
+    let user_id = user.id.0.cast_signed();
 
     if !is_authorised(&config, user_id) {
         warn!("Unauthorized command attempt from user ID: {}", user_id);
@@ -144,126 +281,63 @@ pub async fn handle_command(
 
     match cmd {
         Command::Start | Command::Help => {
+            let desc = html_escape(&Command::descriptions().to_string());
             let help_text = format!(
-                "🤖 *AgentTelegramBot*\n\n\
-                 I receive alerts from your AI coding agents (*Antigravity*, *Claude Code*, *Codex*) \
+                "🤖 <b>AgentTelegramBot</b>\n\n\
+                 I receive alerts from your AI coding agents (<b>Antigravity</b>, <b>Claude Code</b>, <b>Codex</b>) \
                  and route your replies back to them.\n\n\
-                 *Commands:*\n{}\n\n\
-                 *How to interact:*\n\
-                 • Simply *swipe Reply* on any notification to send instructions directly to that session.\n\
-                 • Or use `/select <session_id>` to send commands without replying.",
-                Command::descriptions()
+                 <b>Commands:</b>\n{desc}\n\n\
+                 <b>How to interact:</b>\n\
+                 • Simply <b>swipe Reply</b> on any notification to send instructions directly to that session.\n\
+                 • Or use <code>/select &lt;session_id&gt;</code> to send commands without replying."
             );
             bot.send_message(msg.chat.id, help_text)
-                .parse_mode(ParseMode::Markdown)
+                .parse_mode(ParseMode::Html)
                 .await?;
         }
         Command::Sessions => {
-            match db.list_recent_sessions(10) {
-                Ok(sessions) => {
-                    if sessions.is_empty() {
-                        bot.send_message(msg.chat.id, "No agent sessions recorded yet.")
-                            .await?;
-                    } else {
-                        let targeted = db.get_user_target_session(user_id).unwrap_or(None);
-                        let mut text = String::from("📋 *Recent Agent Sessions:*\n\n");
-                        for s in sessions {
-                            let is_current = targeted.as_deref() == Some(&s.session_id);
-                            let marker = if is_current { " 🎯 *(active)*" } else { "" };
-                            let title = s.title.as_deref().unwrap_or("Untitled");
-                            let label = format_source_label(&s.source, s.host.as_deref());
-                            text.push_str(&format!(
-                                "• *[{}]* {}\n  `{}`{}\n  _Last active: {}_\n\n",
-                                label,
-                                title,
-                                s.session_id,
-                                marker,
-                                s.last_active_at
-                            ));
-                        }
-                        text.push_str("To target a session directly: `/select <session_id>`");
-                        bot.send_message(msg.chat.id, text)
-                            .parse_mode(ParseMode::Markdown)
-                            .await?;
-                    }
-                }
-                Err(e) => {
-                    bot.send_message(msg.chat.id, format!("❌ Error listing sessions: {}", e))
-                        .await?;
-                }
-            }
+            handle_sessions_command(&bot, &msg, &db, user_id).await?;
         }
         Command::Select { session_id } => {
-            let trimmed = session_id.trim();
-            if trimmed.is_empty() {
-                bot.send_message(msg.chat.id, "Please specify a session ID. Example: `/select 70ca591d`")
-                    .parse_mode(ParseMode::Markdown)
-                    .await?;
-                return Ok(());
-            }
-
-            // Verify or find prefix match
-            match db.list_recent_sessions(50) {
-                Ok(sessions) => {
-                    let matched = sessions
-                        .iter()
-                        .find(|s| s.session_id == trimmed || s.session_id.starts_with(trimmed));
-
-                    if let Some(target) = matched {
-                        if let Err(e) = db.set_user_target_session(user_id, &target.session_id) {
-                            bot.send_message(msg.chat.id, format!("❌ Database error: {}", e)).await?;
-                        } else {
-                            let title = target.title.as_deref().unwrap_or("Untitled");
-                            let label = format_source_label(&target.source, target.host.as_deref());
-                            bot.send_message(
-                                msg.chat.id,
-                                format!("🎯 Targeted session: *[{}]* {}\n`{}`\nAny direct messages will now route to this session.",
-                                    label, title, target.session_id)
-                            )
-                            .parse_mode(ParseMode::Markdown)
-                            .await?;
-                        }
-                    } else {
-                        // Still allow setting manually in case it's newly spawned
-                        let _ = db.set_user_target_session(user_id, trimmed);
-                        bot.send_message(
-                            msg.chat.id,
-                            format!("🎯 Targeted session: `{}` (session not yet in history).", trimmed)
-                        )
-                        .parse_mode(ParseMode::Markdown)
-                        .await?;
-                    }
-                }
-                Err(e) => {
-                    bot.send_message(msg.chat.id, format!("❌ Error: {}", e)).await?;
-                }
-            }
+            handle_select_command(&bot, &msg, &db, user_id, &session_id).await?;
         }
         Command::Status => {
             let targeted = db.get_user_target_session(user_id).unwrap_or(None);
-            let mut text = String::from("📊 *Bot Status*\n\n");
+            let mut text = String::from("📊 <b>Bot Status</b>\n\n");
             match targeted {
                 Some(sid) => {
-                    text.push_str(&format!("🎯 *Current Target Session:* `{}`\n", sid));
+                    let escaped_sid = html_escape(&sid);
+                    let _ = writeln!(
+                        text,
+                        "🎯 <b>Current Target Session:</b> <code>{escaped_sid}</code>"
+                    );
                     if let Ok(unconsumed) = db.get_unconsumed_messages(&sid, false) {
-                        text.push_str(&format!("📬 *Pending Inbound Replies:* {}\n", unconsumed.len()));
+                        let _ = writeln!(
+                            text,
+                            "📬 <b>Pending Inbound Replies:</b> {}",
+                            unconsumed.len()
+                        );
                     }
                 }
                 None => {
-                    text.push_str("🎯 *Current Target Session:* None (swipe-reply mode active)\n");
+                    text.push_str(
+                        "🎯 <b>Current Target Session:</b> None (swipe-reply mode active)\n",
+                    );
                 }
             }
-            text.push_str(&format!("🌐 *Local IPC Server:* `{}`\n", config.bind_addr));
+            let bind_addr = html_escape(&config.bind_addr);
+            let _ = writeln!(text, "🌐 <b>Local IPC Server:</b> <code>{bind_addr}</code>");
             bot.send_message(msg.chat.id, text)
-                .parse_mode(ParseMode::Markdown)
+                .parse_mode(ParseMode::Html)
                 .await?;
         }
         Command::Clear => {
             let _ = db.clear_user_target_session(user_id);
             bot.send_message(
                 msg.chat.id,
-                "Targeted session cleared. Direct messages will prompt for target; swipe-replying will continue to work."
-            ).await?;
+                "Targeted session cleared. Direct messages will prompt for target; swipe-replying will continue to work.",
+            )
+            .await?;
         }
     }
     Ok(())
@@ -275,19 +349,18 @@ pub async fn handle_message(
     config: Arc<Config>,
     db: Database,
 ) -> ResponseResult<()> {
-    let user_id = match msg.from.as_ref() {
-        Some(u) => u.id.0 as i64,
-        None => return Ok(()),
+    let Some(user) = msg.from.as_ref() else {
+        return Ok(());
     };
+    let user_id = user.id.0.cast_signed();
 
     if !is_authorised(&config, user_id) {
         warn!("Unauthorized message attempt from user ID: {}", user_id);
         return Ok(());
     }
 
-    let text = match msg.text() {
-        Some(t) => t,
-        None => return Ok(()),
+    let Some(text) = msg.text() else {
+        return Ok(());
     };
 
     // 1. Check if user is replying to a previous bot message
@@ -295,20 +368,33 @@ pub async fn handle_message(
         let reply_msg_id = reply_to.id.0;
         match db.get_session_by_telegram_message(reply_msg_id) {
             Ok(Some((session_id, source))) => {
-                match db.save_inbox_message(&session_id, &source, user_id, text, true, Some(reply_msg_id)) {
+                match db.save_inbox_message(
+                    &session_id,
+                    &source,
+                    user_id,
+                    text,
+                    true,
+                    Some(reply_msg_id),
+                ) {
                     Ok(_) => {
-                        info!("Recorded reply to session {} from user {}", session_id, user_id);
+                        info!(
+                            "Recorded reply to session {} from user {}",
+                            session_id, user_id
+                        );
                         wake_up_agent(&config, &db, &source, &session_id, text).await;
+                        let src = html_escape(&source.to_uppercase());
+                        let sid = html_escape(&session_id);
                         bot.send_message(
                             msg.chat.id,
-                            format!("⚡ *Waking up agent and delivering reply to* `[{}] {}`", source.to_uppercase(), session_id),
+                            format!("⚡ <b>Waking up agent and delivering reply to</b> <code>[{src}] {sid}</code>"),
                         )
-                        .parse_mode(ParseMode::Markdown)
+                        .parse_mode(ParseMode::Html)
                         .reply_parameters(ReplyParameters::new(msg.id))
                         .await?;
                     }
                     Err(e) => {
-                        bot.send_message(msg.chat.id, format!("❌ Failed to store message: {}", e)).await?;
+                        bot.send_message(msg.chat.id, format!("❌ Failed to store message: {e}"))
+                            .await?;
                     }
                 }
                 return Ok(());
@@ -328,16 +414,19 @@ pub async fn handle_message(
         match db.save_inbox_message(&session_id, source, user_id, text, false, None) {
             Ok(_) => {
                 wake_up_agent(&config, &db, source, &session_id, text).await;
+                let src = html_escape(&source.to_uppercase());
+                let sid = html_escape(&session_id);
                 bot.send_message(
                     msg.chat.id,
-                    format!("⚡ *Waking up agent and delivering message to* `[{}] {}`", source.to_uppercase(), session_id),
+                    format!("⚡ <b>Waking up agent and delivering message to</b> <code>[{src}] {sid}</code>"),
                 )
-                .parse_mode(ParseMode::Markdown)
+                .parse_mode(ParseMode::Html)
                 .reply_parameters(ReplyParameters::new(msg.id))
                 .await?;
             }
             Err(e) => {
-                bot.send_message(msg.chat.id, format!("❌ Failed to store message: {}", e)).await?;
+                bot.send_message(msg.chat.id, format!("❌ Failed to store message: {e}"))
+                    .await?;
             }
         }
         return Ok(());
@@ -347,10 +436,10 @@ pub async fn handle_message(
     bot.send_message(
         msg.chat.id,
         "⚠️ No active agent session selected.\n\n\
-         • *Swipe Reply* on any notification message to reply to that specific session.\n\
-         • Or use `/select <session_id>` or `/sessions` to choose a session.",
+         • <b>Swipe Reply</b> on any notification message to reply to that specific session.\n\
+         • Or use <code>/select &lt;session_id&gt;</code> or <code>/sessions</code> to choose a session.",
     )
-    .parse_mode(ParseMode::Markdown)
+    .parse_mode(ParseMode::Html)
     .await?;
 
     Ok(())
